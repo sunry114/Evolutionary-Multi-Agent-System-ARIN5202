@@ -9,6 +9,9 @@ description = "Linux multi-agent collaboration platform: member D interfaces"
 requires-python = ">=3.9"
 classifiers = ["Operating System :: POSIX :: Linux"]
 
+[project.optional-dependencies]
+midtest = ["esprima", "numpy", "textstat"]
+
 [project.scripts]
 evo-v3 = "evo.interfaces.cli:main"
 
@@ -19,5 +22,6 @@ version = {attr = "evo.__version__"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-"evo.interfaces.web" = ["assets/*.html"]
+"evo.interfaces.web" = ["assets/*.html", "assets/*.css", "assets/*.js"]
 "evo.adapters.persistence" = ["migrations/*.sql"]
+"evo.adapters.harness" = ["*.cjs"]

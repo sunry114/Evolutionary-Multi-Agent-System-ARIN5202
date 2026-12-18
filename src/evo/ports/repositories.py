@@ -29,17 +29,18 @@ class TaskRepository(Protocol):
 
 
 class MessageRepository(Protocol):
-    def save_message(self, message: Message) -> None:
+    def save_message(self, message: Message, *, chat_id: str | None = None, group_id: str | None = None) -> None:
         ...
 
     def list_direct_messages(
         self,
         human: str,
         agent: str,
+        *, chat_id: str | None = None,
     ) -> Sequence[Record]:
         ...
 
-    def list_group_messages(self) -> Sequence[Record]:
+    def list_group_messages(self, *, task_id: str | None = None, group_id: str | None = None) -> Sequence[Record]:
         ...
 
 
@@ -62,7 +63,7 @@ class ActionRepository(Protocol):
     def start_action(self, task_id: str, agent: str, tool_name: str, arguments: Record) -> str:
         ...
 
-    def finish_action(self, action_id: str, *, succeeded: bool, result: Record) -> None:
+    def finish_action(self, action_id: str, *, succeeded: bool, result: Record, fail_task: bool = True) -> None:
         ...
 
     def get_action(self, action_id: str) -> Record:
@@ -146,7 +147,4 @@ class MemoryRepository(Protocol):
         ...
 
     def add(self, experience: Experience) -> None:
-        ...
-
-    def adjustment(self, query: str) -> float:
         ...

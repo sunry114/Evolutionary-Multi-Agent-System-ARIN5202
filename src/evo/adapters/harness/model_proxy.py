@@ -2,6 +2,7 @@
 
 import http.client
 import json
+import secrets
 import socketserver
 import ssl
 import threading
@@ -10,11 +11,12 @@ from urllib.parse import urlsplit
 
 
 class ModelProxy:
-    def __init__(self, path, model, credential, *, timeout=30, max_bytes=8 * 1024 * 1024):
+    def __init__(self, path, model, credential, *, timeout=30, max_bytes=8 * 1024 * 1024, client_token=None):
         proxy = self
+        tcp = path is None
+        if tcp and not client_token:
+            raise ValueError("Loopback model bridge requires a client token")
         self.endpoint = urlsplit(model.endpoint)
-        self.requests = 0
-        self.bytes = 0
         self.lock = threading.Lock()
         self.connections = set()
 
@@ -26,8 +28,13 @@ class ModelProxy:
 
             def do_POST(self):
                 connection = None
+                response_started = False
                 try:
                     self.connection.settimeout(timeout)
+                    if client_token and not secrets.compare_digest(
+                            self.headers.get("Authorization", "").encode(), ("Bearer " + client_token).encode()):
+                        self.send_error(403, "Model bridge authorization required")
+                        return
                     incoming = urlsplit(self.path)
                     if (incoming.path not in ("/v1/messages", "/v1/messages/count_tokens")
                             or incoming.query not in ("", "beta=true") or incoming.scheme or incoming.netloc):
@@ -51,10 +58,6 @@ class ModelProxy:
                         body = json.dumps(to_chat(payload, model.model)).encode()
                     else:
                         body = json.dumps(payload).encode()
-                    with proxy.lock:
-                        proxy.requests += 1
-                        if proxy.requests > 64:
-                            raise ValueError()
                     endpoint = proxy.endpoint
                     if endpoint.scheme == "https":
                         connection = http.client.HTTPSConnection(endpoint.hostname, endpoint.port or 443,
@@ -90,42 +93,59 @@ class ModelProxy:
                             raise ValueError()
                         translated = from_chat(json.loads(data), model.model)
                         encoded = as_sse(translated) if payload.get("stream") else json.dumps(translated).encode()
-                        with proxy.lock:
-                            proxy.bytes += len(data) + len(encoded)
-                            if proxy.bytes > max_bytes:
-                                raise ValueError()
-                        self.send_response(200)
-                        self.send_header("Content-Type", "text/event-stream" if payload.get("stream") else "application/json")
-                        self.send_header("Content-Length", str(len(encoded)))
-                        self.end_headers()
-                        self.wfile.write(encoded)
+                        if len(encoded) > max_bytes:
+                            raise ValueError()
+                        response_started = True
+                        self.send_body(200, "text/event-stream" if payload.get("stream") else "application/json", encoded)
                         return
+                    content_type = response.getheader("Content-Type", "application/json")
+                    expected = response.length
+                    if expected is not None and expected > max_bytes:
+                        raise ValueError()
+                    if response.status != 200 or content_type.split(";", 1)[0].strip().lower() != "text/event-stream":
+                        data = response.read(max_bytes + 1)
+                        if (len(data) > max_bytes or (expected is not None and len(data) != expected)
+                                or (response.status == 200 and not data)):
+                            raise ValueError()
+                        response_started = True
+                        self.send_body(response.status, content_type, data)
+                        return
+                    data = response.read1(min(8192, max_bytes))
+                    if not data:
+                        raise ValueError()
+                    response_started = True
                     self.send_response(response.status)
-                    self.send_header("Content-Type", response.getheader("Content-Type", "application/json"))
+                    self.send_header("Content-Type", content_type)
                     self.end_headers()
-                    while True:
-                        data = response.read1(8192)
-                        if not data:
-                            break
-                        with proxy.lock:
-                            proxy.bytes += len(data)
-                            if proxy.bytes > max_bytes:
-                                return
+                    sent = 0
+                    while data:
+                        if sent + len(data) > max_bytes:
+                            return
                         self.wfile.write(data)
                         self.wfile.flush()
+                        sent += len(data)
+                        data = response.read1(min(8192, max_bytes - sent + 1))
                 except Exception:
                     # Details can contain auth headers or provider response bodies.
-                    try:
-                        self.send_error(502, "Model request failed")
-                    except OSError:
-                        pass
+                    if not response_started:
+                        try:
+                            self.send_error(502, "Model request failed")
+                        except OSError:
+                            pass
                 finally:
                     if connection:
                         with proxy.lock:
                             proxy.connections.discard(connection)
                         connection.close()
 
-        class Server(socketserver.ThreadingUnixStreamServer):
+            def send_body(self, status, content_type, data):
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        class Server(socketserver.ThreadingTCPServer if tcp else socketserver.ThreadingUnixStreamServer):
             daemon_threads = True
             block_on_close = False
             slots = threading.BoundedSemaphore(4)
@@ -149,7 +169,8 @@ class ModelProxy:
             def handle_error(self, request, client_address):
                 pass
 
-        self.server = Server(str(path), Handler)
+        self.server = Server(("127.0.0.1", 0) if tcp else str(path), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}" if tcp else None
         self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
 
     def __enter__(self):

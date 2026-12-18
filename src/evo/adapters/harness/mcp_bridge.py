@@ -8,7 +8,9 @@ import socketserver
 import threading
 from dataclasses import asdict, is_dataclass
 
-from evo.ports.harness import HarnessError
+from evo.ports.harness import HarnessError, ToolInputError
+
+from .mcp_client import MCP_RESPONSE_BYTES
 
 
 def schema(properties, required=()):
@@ -17,10 +19,10 @@ def schema(properties, required=()):
 
 
 S = {"type": "string"}
-PURPOSE = {"type": "string", "enum": ["document", "code", "config", "data"]}
+PURPOSE = {"type": "string", "enum": ["document", "code", "config", "data", "slides"]}
 SCHEMAS = {
     "read_file": schema({"path": S, "purpose": PURPOSE}, ("path",)),
-    "write_file": schema({"path": S, "content": S, "purpose": PURPOSE, "overwrite": {"type": "boolean"}}, ("path", "content")),
+    "write_file": schema({"path": S, "content": {"type": "string", "description": "Required: complete UTF-8 file contents to write."}, "purpose": PURPOSE, "overwrite": {"type": "boolean"}}, ("path", "content")),
     "list_files": schema({"path": S}),
     "run_python": schema({"path": S}, ("path",)),
     "delete_file": schema({"path": S, "purpose": PURPOSE}, ("path",)),
@@ -34,6 +36,10 @@ SCHEMAS = {
     "import_artifact": schema({"artifact_id": S, "destination": S}, ("artifact_id", "destination")),
     "delegate": schema({"agent": S, "description": S, "path": S, "contains": S},
                        ("agent", "description", "path", "contains")),
+    "post_issue_comment": schema({"content": S}, ("content",)),
+    "assign_issue_work": schema({"agent": S, "content": S}, ("agent", "content")),
+    "set_issue_status": schema({"status": {"type": "string", "enum": ["in_progress", "in_review", "blocked"]}},
+                               ("status",)),
 }
 CRITICAL_DISPATCH = frozenset(("run_python", "delete_file", "git_init", "git_status", "git_commit", "git_push"))
 
@@ -49,13 +55,20 @@ def jsonable(value):
 class PlatformToolBroker:
     """Constructed by trusted application code, bound to exactly one agent."""
 
-    def __init__(self, executor, *, web=None, artifacts=None, delegation=None):
+    def __init__(self, executor, *, web=None, artifacts=None, delegation=None,
+                 issue_comment=None, issue_assign_work=None, issue_status=None, allow_approval_tools=True,
+                 issue_controls_only=False):
         self.executor = executor
         self.workspace = executor.workspace
         self.repository = executor.repository
         self.web = web
         self.artifacts = artifacts
         self.delegation = delegation
+        self.issue_comment = issue_comment
+        self.issue_assign_work = issue_assign_work
+        self.issue_status = issue_status
+        self.allow_approval_tools = allow_approval_tools
+        self.issue_controls_only = issue_controls_only
 
     def validate(self, request):
         task = self.repository.get_task(request.task_id)
@@ -65,14 +78,27 @@ class PlatformToolBroker:
             raise HarnessError("Harness request does not match the bound task/workspace")
 
     def tools(self):
-        names = set(SCHEMAS)
+        names = {"post_issue_comment", "assign_issue_work", "set_issue_status"} if self.issue_controls_only else set(SCHEMAS)
         if self.web is None:
             names -= {"search", "fetch_url"}
         if self.artifacts is None:
             names -= {"publish_artifact", "list_artifacts", "import_artifact"}
         if self.delegation is None:
             names -= {"delegate"}
-        return [{"name": name, "description": "Platform " + name + "; critical actions wait for human approval.",
+        if self.issue_comment is None:
+            names.discard("post_issue_comment")
+        if self.issue_assign_work is None:
+            names.discard("assign_issue_work")
+        if self.issue_status is None:
+            names.discard("set_issue_status")
+        if not self.allow_approval_tools:
+            from evo.domain.policies import CRITICAL_TOOLS
+            names -= CRITICAL_TOOLS
+        descriptions = {"git_status": "Inspect an initialized Git repository. Use list_files for ordinary workspace files.",
+                        "post_issue_comment": "Post an informational comment or a question for the requester. This never dispatches agents.",
+                        "assign_issue_work": "Give one squad teammate a concrete subtask on this issue. Identify the teammate by handle without @. Use only to request new work.",
+                        "set_issue_status": "Set the assigned issue's status. Review requests apply after successful execution and archiving. Read issue_status for the current status."}
+        return [{"name": name, "description": descriptions.get(name, "Platform " + name),
                  "inputSchema": SCHEMAS[name]} for name in sorted(names)]
 
     def call(self, task_id, name, arguments, *, request_id=None):
@@ -80,8 +106,11 @@ class PlatformToolBroker:
         if name not in allowed or not isinstance(arguments, dict):
             raise HarnessError("Unsupported platform tool")
         spec = SCHEMAS[name]
-        if set(arguments) - set(spec["properties"]) or set(spec["required"]) - set(arguments):
-            raise HarnessError("Invalid platform tool arguments")
+        missing = sorted(set(spec["required"]) - set(arguments))
+        if missing:
+            raise ToolInputError("Missing required fields: " + ", ".join(missing))
+        if set(arguments) - set(spec["properties"]):
+            raise ToolInputError("Unexpected field; use only the declared tool parameters")
         for key, value in arguments.items():
             rule = spec["properties"][key]
             typ = rule["type"]
@@ -90,14 +119,22 @@ class PlatformToolBroker:
                     or (typ == "array" and (not isinstance(value, list) or len(value) > 64
                                             or any(not isinstance(x, str) for x in value)))
                     or ("enum" in rule and value not in rule["enum"])):
-                raise HarnessError("Invalid platform tool argument type")
+                raise ToolInputError("Invalid value for declared field: " + key)
         task = self.repository.get_task(task_id)
         if task["owner"] != self.executor.agent:
             raise HarnessError("Tool task ownership mismatch")
+        if name == "delegate":
+            return self.delegation(task_id, self.executor.agent, **arguments, request_id=request_id)
         if name in CRITICAL_DISPATCH:
             return self.executor.execute(task_id, name, arguments, request_id=request_id)
         if request_id is not None or task["status"] != "running":
             raise HarnessError("Task is not ready for platform tools")
+        if name == "post_issue_comment":
+            return {"status": "success", "result": self.issue_comment(**arguments)}
+        if name == "assign_issue_work":
+            return {"status": "success", "result": self.issue_assign_work(**arguments)}
+        if name == "set_issue_status":
+            return {"status": "success", "result": self.issue_status(**arguments)}
         # Content is private workspace data, not durable audit metadata.
         summary = {key: value for key, value in arguments.items() if key not in ("content", "query", "url")}
         action_id = self.repository.start_action(task_id, self.executor.agent, name, summary)
@@ -110,21 +147,18 @@ class PlatformToolBroker:
                              "sha256": hashlib.sha256(content.encode()).hexdigest()}
             elif name in ("search", "fetch_url"):
                 value = getattr(self.web, name)(**arguments)
-            elif name == "delegate":
-                value = self.delegation(task_id, **arguments)
             else:
                 method = {"publish_artifact": "publish", "list_artifacts": "list_available", "import_artifact": "import_artifact"}[name]
                 value = getattr(self.artifacts, method)(**arguments)
-                if name == "import_artifact":
+                if name == "publish_artifact":
+                    self.repository.append_event(task_id=task_id, event_type="artifact_published",
+                                                 actor=self.executor.agent, payload={
+                                                     "artifact": asdict(value), "path": arguments["path"],
+                                                     "purpose": value.purpose})
+                elif name == "import_artifact":
                     value = {"path": arguments["destination"], "purpose": value.purpose, "sha256": value.sha256}
-            status = "success"
-            if name == "delegate" and value["status"] != "success":
-                # A child approval cannot be replayed as a fresh delegation.
-                # Surface a stopped parent instead of hiding the child failure.
-                status = "blocked" if value["status"] in ("blocked", "waiting_human") else "failed"
-            self.repository.finish_action(action_id, succeeded=status == "success",
-                                          result={"status": status})
-            return {"status": status, "action_id": action_id, "result": jsonable(value)}
+            self.repository.finish_action(action_id, succeeded=True, result={"status": "success"})
+            return {"status": "success", "action_id": action_id, "result": jsonable(value)}
         except Exception:
             self.repository.finish_action(action_id, succeeded=False, result={"error": "tool_failed"})
             raise HarnessError("Platform tool failed") from None
@@ -145,7 +179,6 @@ class MCPBridge:
 
         class Handler(socketserver.StreamRequestHandler):
             def handle(self):
-                self.connection.settimeout(610)
                 while True:
                     try:
                         line = self.rfile.readline(2 * 1024 * 1024 + 1)
@@ -160,8 +193,18 @@ class MCPBridge:
                     except Exception:
                         response = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Invalid MCP request"}}
                     if response is not None:
-                        self.wfile.write(json.dumps(response, ensure_ascii=False).encode() + b"\n")
-                        self.wfile.flush()
+                        encoded = json.dumps(response, ensure_ascii=False).encode() + b"\n"
+                        if len(encoded) > MCP_RESPONSE_BYTES:
+                            encoded = json.dumps({
+                                "jsonrpc": "2.0", "id": response["id"],
+                                "error": {"code": -32000, "message": "MCP response exceeds its message limit"},
+                            }).encode() + b"\n"
+                        self.connection.settimeout(10)
+                        try:
+                            self.wfile.write(encoded)
+                            self.wfile.flush()
+                        finally:
+                            self.connection.settimeout(None)
 
         self.server = _Server(str(path), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)

@@ -1,4 +1,4 @@
-"""Bound both pipes and stdin, enforce deadlines, kill the entire process group."""
+"""Read bounded process output and enforce process deadlines."""
 
 import os
 import selectors
@@ -7,18 +7,42 @@ import subprocess
 import time
 from dataclasses import dataclass
 
+from .output import TOOL_PREVIEW_BYTES
+
 
 @dataclass(frozen=True)
 class ProcessOutcome:
     exit_code: int
     reason: str = ""
+    stderr: str = ""
 
 
-def capture(process, prompt, *, timeout, limit, stop, on_line):
-    deadline = time.monotonic() + timeout
+def terminate_group(process):
+    """Signal the process group we started and give reaping a bounded wait."""
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        if process.poll() is None:
+            try:
+                process.kill()
+            except (ProcessLookupError, PermissionError):
+                pass
+    try:
+        return process.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        return None
+
+
+def capture(process, prompt, *, timeout, max_event_bytes, stop, on_line, keep_stderr=False):
+    deadline = None if timeout is None else time.monotonic() + timeout
     incoming = bytearray()
-    written = total = 0
+    stderr = bytearray()
+    stderr_truncated = False
+    written = 0
     reason = ""
+    drain_deadline = None
     data = prompt.encode("utf-8")
     try:
         with selectors.DefaultSelector() as selector:
@@ -27,13 +51,18 @@ def capture(process, prompt, *, timeout, limit, stop, on_line):
                                         (process.stderr, "stderr", selectors.EVENT_READ)):
                 os.set_blocking(stream.fileno(), False)
                 selector.register(stream, mode, name)
-            while selector.get_map():
+            while selector.get_map() or process.poll() is None:
                 reason = stop()
                 if reason:
                     break
-                if time.monotonic() >= deadline:
+                if deadline is not None and time.monotonic() >= deadline:
                     reason = "timeout"
                     break
+                if process.poll() is not None:
+                    if drain_deadline is None:
+                        drain_deadline = time.monotonic() + 2
+                    elif time.monotonic() >= drain_deadline:
+                        break
                 for key, _ in selector.select(0.05):
                     stream, name = key.fileobj, key.data
                     if name == "stdin":
@@ -48,40 +77,38 @@ def capture(process, prompt, *, timeout, limit, stop, on_line):
                     chunk = os.read(stream.fileno(), 8192)
                     if not chunk:
                         selector.unregister(stream)
-                        if name == "stdout" and incoming:
+                        if name == "stdout" and incoming and not incoming.isspace():
                             on_line(bytes(incoming))
-                            incoming.clear()
                         continue
-                    total += len(chunk)
-                    if total > limit:
-                        reason = "output_limit"
-                        break
                     if name == "stderr":
-                        continue  # Drain, count, and discard; never log raw diagnostics.
-                    incoming.extend(chunk)
-                    if len(incoming) > 1024 * 1024:
-                        reason = "protocol_error"
+                        if keep_stderr:
+                            stderr.extend(chunk)
+                            if len(stderr) > TOOL_PREVIEW_BYTES:
+                                del stderr[:-TOOL_PREVIEW_BYTES]
+                                stderr_truncated = True
+                        continue
+                    parts = chunk.split(b"\n")
+                    for index, part in enumerate(parts):
+                        if len(incoming) + len(part) > max_event_bytes:
+                            reason = "event_size_limit"
+                            break
+                        incoming.extend(part)
+                        if index < len(parts) - 1:
+                            if incoming and not incoming.isspace():
+                                on_line(bytes(incoming))
+                            incoming.clear()
+                    if reason:
                         break
-                    while b"\n" in incoming:
-                        line, _, rest = incoming.partition(b"\n")
-                        incoming[:] = rest
-                        if line.strip():
-                            on_line(bytes(line))
                 if reason:
                     break
-            if not reason:
-                try:
-                    process.wait(timeout=max(0.001, deadline - time.monotonic()))
-                except subprocess.TimeoutExpired:
-                    reason = "timeout"
     finally:
-        # Also terminate descendants that inherited pipes or outlived their parent.
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        process.wait()
+        exit_code = terminate_group(process)
         for stream in (process.stdin, process.stdout, process.stderr):
             if not stream.closed:
                 stream.close()
-    return ProcessOutcome(process.returncode, reason)
+    diagnostic = stderr.decode("utf-8", errors="replace")
+    if stderr_truncated:
+        diagnostic = "[Earlier stderr truncated]\n" + diagnostic
+    if exit_code is None:
+        return ProcessOutcome(-signal.SIGKILL, reason or "process_cleanup_failed", diagnostic)
+    return ProcessOutcome(exit_code, reason, diagnostic)

@@ -13,7 +13,9 @@ from pathlib import Path
 from evo.adapters.tools.filesystem import _directory, _read_at, _write_at
 from evo.config import HarnessConfig
 from evo.ports.harness import (ArtifactRef, HarnessCleanupError, HarnessError, HarnessEvent, ResumeRef,
-                               RunHandle, RunRequest, RunResult, identifier)
+                               RunHandle, RunRequest, RunResult, ToolInputError, identifier)
+
+from .output import output_preview
 
 
 def request_record(request):
@@ -82,14 +84,9 @@ class ManagedHarness:
 
     def _event(self, control, kind, payload=None):
         with control.lock:
-            events = control.record["events"]
-            if kind != "result" and (len(events) >= 511 or
-                    len(json.dumps(control.record).encode()) + len(json.dumps(payload or {}).encode()) > 1536 * 1024):
-                control.failure = "event_limit"
-                control.stop.set()
-                raise HarnessError("Harness event limit exceeded")
-            events.append({"sequence": len(events) + 1, "kind": kind, "payload": self._clean(payload or {})})
-            self._save(control)
+            if kind != "assistant":
+                self._save(control)
+            self.broker.repository.append_harness_event(control.record["run_id"], kind, self._clean(payload or {}))
 
     def start(self, request):
         return self._spawn(request)
@@ -133,7 +130,7 @@ class ManagedHarness:
         run_id = uuid.uuid4().hex
         record = {"run_id": run_id, "adapter": self.adapter_name, "identity": self._identity(),
                   "request": saved_request, "native_session_id": str(uuid.uuid4()),
-                  "events": [], "result": None, "pending": None, "inflight": None,
+                  "result": None, "pending": None, "inflight": None,
                   "context": [], "artifacts": [], "tool_calls": 0, "baseline_index": 0}
         if previous:
             for key in ("pending", "context", "artifacts", "tool_calls", "baseline_index"):
@@ -172,8 +169,13 @@ class ManagedHarness:
     def events(self, handle, after=0):
         if type(after) is not int or after < 0:
             raise HarnessError("Invalid event cursor")
-        record = self._load(handle.run_id)
-        return tuple(HarnessEvent(**event) for event in record["events"] if event["sequence"] > after)
+        with self._lock:
+            control = self._active.get(handle.run_id)
+        if control is None:
+            record = self._load(handle.run_id)
+            if "events" in record:  # Checkpoints written before the separate event stream.
+                return tuple(HarnessEvent(**event) for event in record["events"] if event["sequence"] > after)
+        return tuple(HarnessEvent(**event) for event in self.broker.repository.list_harness_events(handle.run_id, after))
 
     @staticmethod
     def _result(value):
@@ -204,17 +206,25 @@ class ManagedHarness:
             raise HarnessError("Run is not owned by this process; inspect/reconcile before recovery")
         return result
 
+    @staticmethod
+    def _pending_status(pending):
+        return "waiting_dependency" if pending["name"] == "delegate" else "waiting_human"
+
     def _call(self, control, request, name, arguments, *, request_id=None):
         with control.operation_lock:
             if control.stop.is_set() or (control.record["pending"] and request_id is None):
                 raise HarnessError("Harness is paused or stopping")
             with control.lock:
                 if request_id is None:
-                    control.record["tool_calls"] += 1
-                    if control.record["tool_calls"] > self.config.max_tool_calls:
+                    if control.record["tool_calls"] >= self.config.max_tool_calls:
+                        if self.config.native_issue_tools:
+                            return {"status": "failed", "error": "tool_limit",
+                                    "message": "Platform tool budget exhausted. Finish with existing evidence "
+                                               "and native tools, and report any remaining gaps."}
                         control.failure = "tool_limit"
                         control.stop.set()
                         raise HarnessError("Harness tool limit exceeded")
+                    control.record["tool_calls"] += 1
                 if len(json.dumps(arguments).encode()) > 65536:
                     raise HarnessError("Platform tool arguments exceed harness limits")
                 if len(json.dumps(control.record).encode()) > 1024 * 1024:
@@ -225,29 +235,40 @@ class ManagedHarness:
                 self._event(control, "tool_call", {"name": name})
             try:
                 result = self.broker.call(request.task_id, name, arguments, request_id=request_id)
+            except ToolInputError as error:
+                result = {"status": "failed", "error": "invalid_tool_input", "message": str(error)}
             except Exception:
                 control.failure = "platform_tool_error"
                 control.stop.set()
                 result = {"status": "failed", "error": "platform_tool_rejected"}
-            encoded = json.dumps(self._clean(result), ensure_ascii=False)
-            if len(encoded.encode()) > 16384:
-                result = {"status": result.get("status", "failed"), "action_id": result.get("action_id"),
-                          "output_truncated": True, "result": self._clean(encoded[:8192])}
+            result = self._clean(result)
+            encoded = json.dumps(result, ensure_ascii=False)
+            preview, truncated = output_preview(encoded)
+            recorded = result
+            if truncated:
+                recorded = {"status": result.get("status", "failed"), "action_id": result.get("action_id"),
+                            "output_truncated": True, "result": preview}
+            recovery_result = recorded if len(encoded.encode()) > 16384 else result
             with control.lock:
                 if not control.failure:
                     control.record["inflight"] = None
-                if result.get("status") == "waiting_human":
-                    control.record["pending"] = {"name": name, "arguments": arguments, "request_id": result["request_id"]}
+                if result.get("status") in ("waiting_human", "waiting_dependency"):
+                    continuation_key = "delegation_id" if name == "delegate" else "request_id"
+                    control.record["pending"] = {"name": name, "arguments": arguments,
+                                                 "request_id": result[continuation_key]}
                 else:
                     control.record["pending"] = None
-                    control.record["context"].append(self._clean({"tool": name, "arguments": arguments, "outcome": result}))
+                    control.record["context"].append(self._clean(
+                        {"tool": name, "arguments": arguments, "outcome": recovery_result}))
                     if name in ("write_file", "import_artifact") and result.get("status") == "success":
                         artifact = result["result"]
                         control.record["artifacts"] = [a for a in control.record["artifacts"] if a["path"] != artifact["path"]] + [artifact]
                 self._event(control, "tool_result", {"name": name, "status": result.get("status"),
-                                                       "request_id": result.get("request_id"), "action_id": result.get("action_id"),
-                                                       "outcome": self._clean(result)})
-            return self._clean(result)
+                                                       "request_id": result.get("request_id"),
+                                                       "delegation_id": result.get("delegation_id"),
+                                                       "action_id": result.get("action_id"),
+                                                       "outcome": recorded})
+            return result
 
     def _worker(self, control, request):
         status, text, error, exit_code = "failed", "", "harness_failed", None
@@ -255,8 +276,8 @@ class ManagedHarness:
             pending = control.record["pending"]
             if pending:
                 outcome = self._call(control, request, **pending)
-                if outcome["status"] == "waiting_human":
-                    status, error = "waiting_human", ""
+                if outcome["status"] in ("waiting_human", "waiting_dependency"):
+                    status, error = outcome["status"], ""
                 elif outcome["status"] != "success":
                     status, error = "blocked" if outcome["status"] == "blocked" else "failed", "platform_action_stopped"
                 else:
@@ -280,7 +301,7 @@ class ManagedHarness:
                 if control.failure:
                     status, error = "failed", control.failure
                 elif control.record["pending"]:
-                    status, error = "waiting_human", ""
+                    status, error = self._pending_status(control.record["pending"]), ""
                 elif control.stop.is_set():
                     status, error = ("failed", control.failure) if control.failure else ("cancelled", "cancelled")
                 ref = ResumeRef(control.record["run_id"], request.task_id, request.agent, request.session_scope)

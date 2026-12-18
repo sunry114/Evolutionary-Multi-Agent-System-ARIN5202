@@ -25,11 +25,14 @@ class ProxyTests(unittest.TestCase):
                                  "body": json.loads(self.rfile.read(int(self.headers["Content-Length"])))})
                 status = 302 if self.server.redirect else 200
                 self.send_response(status)
-                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Type", getattr(self.server, "content_type", "application/json"))
                 self.send_header("Location", "https://unapproved.example/")
                 self.send_header("Set-Cookie", "private=value")
                 self.end_headers()
-                self.wfile.write(json.dumps(getattr(self.server, "reply", {"ok": True})).encode())
+                body = getattr(self.server, "raw_reply", None)
+                if body is None:
+                    body = json.dumps(getattr(self.server, "reply", {"ok": True})).encode()
+                self.wfile.write(body)
 
         self.upstream = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.upstream.redirect = False
@@ -89,10 +92,31 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(self.request("/v1/messages/count_tokens")[0], 200)
         self.assertEqual(self.received[0]["path"], "/anthropic/v1/messages/count_tokens")
 
-    def test_request_budget_prevents_an_unbounded_cli_loop(self):
-        self.proxy.requests = 64
+    def test_proxy_forwards_requests_beyond_the_old_limit(self):
+        for request_number in range(1, 67):
+            with self.subTest(request_number=request_number):
+                self.assertEqual(self.request()[0], 200)
+        self.assertEqual(len(self.received), 66)
+
+    def test_later_stream_is_complete_after_crossing_eight_mib_across_requests(self):
+        self.upstream.content_type = "text/event-stream"
+        self.upstream.raw_reply = b"data: " + b"x" * (5 * 1024 * 1024) + b"\n\nevent: message_stop\n\n"
+        for _ in range(2):
+            status, _, body = self.request()
+            self.assertEqual(status, 200)
+            self.assertTrue(body == self.upstream.raw_reply)
+
+    def test_single_response_over_limit_does_not_affect_next_response(self):
+        self.upstream.raw_reply = b"x" * (8 * 1024 * 1024 + 1)
         self.assertEqual(self.request()[0], 502)
-        self.assertEqual(self.received, [])
+        self.upstream.raw_reply = b'{"ok":true}'
+        self.assertEqual(self.request()[2], self.upstream.raw_reply)
+
+    def test_empty_success_response_returns_gateway_error(self):
+        self.upstream.raw_reply = b""
+        for kind in ("application/json", "text/event-stream"):
+            self.upstream.content_type = kind
+            self.assertEqual(self.request()[0], 502)
 
 
 class HKGAIProxyTests(unittest.TestCase):
@@ -103,9 +127,9 @@ class HKGAIProxyTests(unittest.TestCase):
         ProxyTests.setUp(self)
         self.proxy.__exit__(None, None, None)
         self.path.unlink()
-        model = SimpleNamespace(provider="hkgai", model="permitted",
-                                endpoint=f"http://127.0.0.1:{self.upstream.server_port}/v1")
-        self.proxy = ModelProxy(self.path, model, "fixture-credential", timeout=1)
+        self.proxy_model = SimpleNamespace(provider="hkgai", model="permitted",
+                                          endpoint=f"http://127.0.0.1:{self.upstream.server_port}/v1")
+        self.proxy = ModelProxy(self.path, self.proxy_model, "fixture-credential", timeout=1)
         self.proxy.__enter__()
         self.addCleanup(self.proxy.__exit__, None, None, None)
         self.upstream.reply = {"id": "fixture", "choices": [{"finish_reason": "stop",
@@ -123,6 +147,20 @@ class HKGAIProxyTests(unittest.TestCase):
         self.assertNotIn("x-api-key", sent["headers"])
         self.assertEqual(headers["Content-Type"], "text/event-stream")
         self.assertIn(b"event: message_stop", body)
+
+    def test_host_bridge_rejects_other_loopback_clients(self):
+        with ModelProxy(None, self.proxy_model, "fixture-credential", client_token="test-session") as proxy:
+            for authorization, status in (("Bearer other-session", 403), ("Bearer test-session", 200)):
+                connection = http.client.HTTPConnection(*proxy.server.server_address, timeout=2)
+                try:
+                    connection.request("POST", "/v1/messages", '{"messages":[]}', {"Authorization": authorization})
+                    response = connection.getresponse()
+                    self.assertEqual(response.status, status)
+                    response.read()
+                finally:
+                    connection.close()
+        self.assertEqual(len(self.received), 1)
+        self.assertEqual(self.received[0]["headers"]["Authorization"], "Bearer fixture-credential")
 
     def test_json_result_and_unsupported_counting(self):
         status, _, body = self.request()
@@ -142,3 +180,11 @@ class HKGAIProxyTests(unittest.TestCase):
         status, _, _ = self.request(body={"messages": [{"role": "user", "content": [{"type": "image"}]}]})
         self.assertEqual(status, 502)
         self.assertEqual(self.received, [])
+
+    def test_translated_responses_have_independent_size_limits(self):
+        text = "x" * (3 * 1024 * 1024)
+        self.upstream.reply["choices"][0]["message"]["content"] = text
+        for _ in range(2):
+            status, _, body = self.request()
+            self.assertEqual(status, 200)
+            self.assertTrue(json.loads(body)["content"][0]["text"] == text)
