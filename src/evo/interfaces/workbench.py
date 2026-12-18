@@ -18,6 +18,13 @@ from evo.interfaces.sqlite_application import CHAT_OPERATIONS, required_text
 from evo.ports.harness import MAX_RUN_PROMPT_BYTES, HarnessCleanupError, HarnessError, RunRequest, ToolInputError
 
 
+def _parse_timestamp(value):
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%S.%f%z")
+
+
 def _add_message_durations(detail):
     issue_id = detail["issue"]["id"]
     messages = {message["id"]: message for message in detail["messages"]
@@ -49,8 +56,8 @@ def _add_message_durations(detail):
                 if result == content or result.endswith("\n\n" + content):
                     run = finished_run
             if run and run["agent"] == message["sender"]:
-                elapsed = (datetime.fromisoformat(message["created_at"]) -
-                           datetime.fromisoformat(run["started_at"])).total_seconds()
+                elapsed = (_parse_timestamp(message["created_at"]) -
+                           _parse_timestamp(run["started_at"])).total_seconds()
                 if elapsed >= 0:
                     message["elapsed_seconds"] = int(elapsed)
 
